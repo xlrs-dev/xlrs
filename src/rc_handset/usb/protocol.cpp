@@ -60,6 +60,9 @@ bool commandTypeFromName(const std::string& name, CommandType& out) {
     else if (name == "binding_clear") out = CommandType::BindingClear;
     else if (name == "binding_verify") out = CommandType::BindingVerify;
     else if (name == "special_mode") out = CommandType::SpecialMode;
+    else if (name == "elrs_detect") out = CommandType::ElrsDetect;
+    else if (name == "elrs_binding_set") out = CommandType::ElrsBindingSet;
+    else if (name == "elrs_bind") out = CommandType::ElrsBind;
     else return false;
     return true;
 }
@@ -109,6 +112,13 @@ bool validateRequiredFields(const ParsedCommand& command, ParseResult& result) {
         if (command.value.empty()) {
             result = parseError(ParseError::MissingRequiredArgument,
                                 "binding command requires value");
+            return false;
+        }
+        break;
+    case CommandType::ElrsBindingSet:
+        if (command.value.empty()) {
+            result = parseError(ParseError::MissingRequiredArgument,
+                                "elrs_binding_set requires value");
             return false;
         }
         break;
@@ -253,6 +263,9 @@ const char* commandTypeName(CommandType type) {
     case CommandType::BindingClear: return "binding_clear";
     case CommandType::BindingVerify: return "binding_verify";
     case CommandType::SpecialMode: return "special_mode";
+    case CommandType::ElrsDetect: return "elrs_detect";
+    case CommandType::ElrsBindingSet: return "elrs_binding_set";
+    case CommandType::ElrsBind: return "elrs_bind";
     }
     return "unknown";
 }

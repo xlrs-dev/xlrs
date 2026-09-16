@@ -13,6 +13,7 @@
 #include "rc_handset/config/config.h"
 #include "rc_handset/core1/Runtime.h"
 #include "rc_handset/display/OledDisplay.h"
+#include "rc_handset/elrs/ElrsParameterProtocol.h"
 #include "rc_handset/input/ArduinoInputSampler.h"
 #include "rc_handset/power/Rp2350Power.h"
 #include "rc_handset/telemetry/HandsetTelemetry.h"
@@ -583,6 +584,114 @@ static bool proxyTxBindingRequest(const BindingControlRequest& request, BindingS
     return false;
 }
 
+// --- ExpressLRS parameter-protocol support --------------------------------
+//
+// Unlike XLRS binding (a custom CRSF frame type only the XLRS TX understands),
+// a stock ELRS TX module exposes its binding phrase and "Bind" action through
+// the standard CRSF parameter tree (PARAMETER_READ / PARAMETER_SETTINGS_ENTRY
+// / PARAMETER_WRITE) -- the same tree the ExpressLRS Lua script and
+// Configurator walk. These helpers do the same walk, reusing the exact
+// send-then-wait pattern proxyTxBindingRequest() already uses for XLRS
+// binding. See rc_handset/elrs/ElrsParameterProtocol.h for the frame layout
+// and its bench-validation caveat.
+static uint8_t g_elrsPhraseFieldIndex = 0xFF;  // 0xFF = not yet discovered
+static uint8_t g_elrsBindFieldIndex = 0xFF;
+
+static bool proxyElrsParameterRead(uint8_t fieldIndex, rc_handset::elrs::ParsedParameterEntry& entry) {
+    uint8_t requestFrame[16];
+    const size_t requestLen =
+        rc_handset::elrs::encodeParameterReadFrame(fieldIndex, requestFrame, sizeof(requestFrame));
+    if (requestLen == 0) return false;
+    Serial2.write(requestFrame, requestLen);
+
+    rc_handset::elrs::ParameterEntryParser parser;
+    uint8_t telemetryFrame[64];
+    uint8_t telemetryFrameLen = 0;
+    const uint32_t startMs = millis();
+    while (static_cast<uint32_t>(millis() - startMs) < 400u) {
+        while (Serial2.available()) {
+            const uint8_t byte = static_cast<uint8_t>(Serial2.read());
+            if (parser.feed(byte, entry) && entry.fieldIndex == fieldIndex) {
+                return true;
+            }
+            if (parseCrsfTelemetryByte(byte, telemetryFrame, telemetryFrameLen)) {
+                handleCrsfTelemetryFrame(telemetryFrame, telemetryFrameLen);
+            }
+        }
+        handset_power::rcPowerService();
+        rc_handset::core1::loopOnceFallback();
+        yield();
+    }
+    return false;
+}
+
+// Linear scan of the module's flat parameter-field index space (field 0 is
+// conventionally the root folder, so we start at 1). Stops as soon as both
+// target fields are found, or after kMaxFieldsToScan misses/timeouts.
+// NOTE: fields whose value spans more than one CRSF frame (chunksRemaining
+// != 0) are skipped -- the binding-phrase and bind-command labels are short
+// enough in practice to fit a single frame, but a module with an unusually
+// long label here would not be discovered. Flagged as a known limitation,
+// not yet hit against real hardware from this codebase.
+static void discoverElrsFields() {
+    g_elrsPhraseFieldIndex = 0xFF;
+    g_elrsBindFieldIndex = 0xFF;
+    static constexpr uint8_t kMaxFieldsToScan = 48;
+    for (uint8_t fieldIndex = 1; fieldIndex < kMaxFieldsToScan; ++fieldIndex) {
+        rc_handset::elrs::ParsedParameterEntry entry{};
+        if (!proxyElrsParameterRead(fieldIndex, entry)) continue;
+        if (entry.chunksRemaining != 0) continue;
+        if (rc_handset::elrs::looksLikeBindingPhraseField(entry)) {
+            g_elrsPhraseFieldIndex = fieldIndex;
+        } else if (rc_handset::elrs::looksLikeBindCommandField(entry)) {
+            g_elrsBindFieldIndex = fieldIndex;
+        }
+        if (g_elrsPhraseFieldIndex != 0xFF && g_elrsBindFieldIndex != 0xFF) break;
+    }
+}
+
+static void drainElrsSerialFor(uint32_t durationMs) {
+    uint8_t frame[64];
+    uint8_t frameLen = 0;
+    const uint32_t startMs = millis();
+    do {
+        while (Serial2.available()) {
+            const uint8_t byte = static_cast<uint8_t>(Serial2.read());
+            if (parseCrsfTelemetryByte(byte, frame, frameLen)) {
+                handleCrsfTelemetryFrame(frame, frameLen);
+            }
+        }
+        handset_power::rcPowerService();
+        rc_handset::core1::loopOnceFallback();
+        yield();
+    } while (static_cast<uint32_t>(millis() - startMs) < durationMs);
+}
+
+static bool setElrsBindingPhrase(const char* phrase) {
+    if (g_elrsPhraseFieldIndex == 0xFF) discoverElrsFields();
+    if (g_elrsPhraseFieldIndex == 0xFF) return false;
+    uint8_t frame[64];
+    const size_t frameLen = rc_handset::elrs::encodeParameterWriteStringFrame(
+        g_elrsPhraseFieldIndex, phrase, frame, sizeof(frame));
+    if (frameLen == 0) return false;
+    Serial2.write(frame, frameLen);
+    drainElrsSerialFor(200u); // ELRS parameter writes aren't acked with a response frame
+    return true;
+}
+
+static bool triggerElrsBind() {
+    if (g_elrsBindFieldIndex == 0xFF) discoverElrsFields();
+    if (g_elrsBindFieldIndex == 0xFF) return false;
+    uint8_t frame[16];
+    const size_t frameLen = rc_handset::elrs::encodeParameterWriteU8Frame(
+        g_elrsBindFieldIndex, static_cast<uint8_t>(rc_handset::elrs::ElrsCommandStep::Click),
+        frame, sizeof(frame));
+    if (frameLen == 0) return false;
+    Serial2.write(frame, frameLen);
+    drainElrsSerialFor(200u);
+    return true;
+}
+
 static void serviceTxBindingProbe() {
     const uint32_t nowMs = millis();
     const uint32_t intervalMs = g_haveTxBindingStatus ? 30000u : 2000u;
@@ -692,7 +801,7 @@ static bool handleRcV1Command(const char* line) {
             Serial.print(handset_usb::formatOk(command, {
                 {"role", "rc_handset"},
                 {"fw", "0.1"},
-                {"caps", "state,stream_state,config,calibration,binding,tx_proxy"},
+                {"caps", "state,stream_state,config,calibration,binding,tx_proxy,elrs"},
             }).c_str());
             return true;
 
@@ -752,6 +861,41 @@ static bool handleRcV1Command(const char* line) {
                 return true;
             }
             printBindingResponse(command, status, result, responseOp);
+            return true;
+        }
+
+        case handset_usb::CommandType::ElrsDetect: {
+            discoverElrsFields();
+            Serial.print(handset_usb::formatOk(command, {
+                {"phrase_field", g_elrsPhraseFieldIndex != 0xFF ? std::to_string(g_elrsPhraseFieldIndex) : ""},
+                {"bind_field", g_elrsBindFieldIndex != 0xFF ? std::to_string(g_elrsBindFieldIndex) : ""},
+                {"found", (g_elrsPhraseFieldIndex != 0xFF || g_elrsBindFieldIndex != 0xFF) ? "1" : "0"},
+            }).c_str());
+            return true;
+        }
+
+        case handset_usb::CommandType::ElrsBindingSet: {
+            if (!validateBindingPhrase(command.value.c_str())) {
+                Serial.print(handset_usb::formatErr(command, "invalid_phrase",
+                                                    "phrase must be 1..32 printable bytes").c_str());
+                return true;
+            }
+            if (!setElrsBindingPhrase(command.value.c_str())) {
+                Serial.print(handset_usb::formatErr(command, "elrs_field_not_found",
+                                                    "could not find ELRS binding-phrase field -- run elrs_detect first").c_str());
+                return true;
+            }
+            Serial.print(handset_usb::formatOk(command, {{"phrase", command.value}}).c_str());
+            return true;
+        }
+
+        case handset_usb::CommandType::ElrsBind: {
+            if (!triggerElrsBind()) {
+                Serial.print(handset_usb::formatErr(command, "elrs_field_not_found",
+                                                    "could not find ELRS bind-command field -- run elrs_detect first").c_str());
+                return true;
+            }
+            Serial.print(handset_usb::formatOk(command, {}).c_str());
             return true;
         }
 

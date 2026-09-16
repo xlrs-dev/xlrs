@@ -60,6 +60,7 @@ interface DeviceSession {
   info: Record<string, string>;
   caps: Set<string>;
   txInfo: Record<string, string>;
+  elrsInfo: Record<string, string>;
   config: RcConfig;
   state: LiveState | null;
   binding: BindingInfo | null;
@@ -233,6 +234,7 @@ function createSession(key: DeviceKey, label: string): DeviceSession {
     info: {},
     caps: new Set(),
     txInfo: {},
+    elrsInfo: {},
     config: cloneConfig(defaultConfig),
     state: null,
     binding: null,
@@ -1099,7 +1101,31 @@ function bindingSide(title: string, session: DeviceSession, target: BindingTarge
         <button data-action="binding-verify" data-target="${target}" ${disabled(!isConnected(session) || !ui.phrase)}>Verify</button>
         <button class="danger" data-action="binding-clear" data-target="${target}" ${disabled(!isConnected(session))}>Clear</button>
       </div>
+      ${target === "tx" ? elrsBlock(session) : ""}
     </article>
+  `;
+}
+
+function elrsBlock(session: DeviceSession): string {
+  const phraseField = session.elrsInfo.phrase_field;
+  const bindField = session.elrsInfo.bind_field;
+  const found = session.elrsInfo.found === "1";
+  let statusLine = `<p class="muted">Run <code>Detect ELRS</code> if the attached TX is a stock ExpressLRS module (not the XLRS TX) -- it uses the standard CRSF parameter protocol instead of XLRS binding above.</p>`;
+  if (Object.keys(session.elrsInfo).length) {
+    statusLine = found
+      ? `<p class="success">ELRS parameter fields found (phrase field ${escapeHtml(phraseField || "-")}, bind field ${escapeHtml(bindField || "-")}).</p>`
+      : `<p class="error">No ELRS parameter fields found -- attached TX is likely not running ExpressLRS, or is unresponsive.</p>`;
+  }
+  return `
+    <div class="subpanel elrs-panel">
+      <h4>ExpressLRS (alternative TX)</h4>
+      ${statusLine}
+      <div class="actions">
+        <button class="secondary" data-action="elrs-detect" ${disabled(!isConnected(session))}>Detect ELRS</button>
+        <button data-action="elrs-binding-set" ${disabled(!isConnected(session) || !ui.phrase)}>Set ELRS phrase</button>
+        <button data-action="elrs-bind" ${disabled(!isConnected(session))}>Bind now</button>
+      </div>
+    </div>
   `;
 }
 
@@ -1161,6 +1187,9 @@ async function handleAction(target: HTMLElement): Promise<void> {
   if (action === "binding-set") await bindingCommand(target.dataset.target as BindingTarget, "set");
   if (action === "binding-verify") await bindingCommand(target.dataset.target as BindingTarget, "verify");
   if (action === "binding-clear") await bindingCommand(target.dataset.target as BindingTarget, "clear");
+  if (action === "elrs-detect") await elrsDetect();
+  if (action === "elrs-binding-set") await elrsBindingSet();
+  if (action === "elrs-bind") await elrsBind();
 }
 
 async function connect(session: DeviceSession): Promise<void> {
@@ -1549,6 +1578,30 @@ async function bindingCommand(target: BindingTarget, command: "get" | "set" | "v
 
   session.binding = normalizeBinding(response.fields);
   setStatus(`${target.toUpperCase()} binding ${command} complete.`, "ok");
+  render();
+}
+
+// ELRS controls always act on the RC USB session (ui.rc) -- an ExpressLRS
+// TX module sits in the same physical slot as the XLRS TX and is reached
+// the same way, proxied through the handset's CRSF UART.
+async function elrsDetect(): Promise<void> {
+  setStatus("Scanning ELRS parameter tree for binding phrase / bind fields (can take a few seconds)...", "info");
+  render();
+  const response = await ui.rc.transport.elrsDetect();
+  ui.rc.elrsInfo = { ...response.fields };
+  setStatus(response.fields.found === "1" ? "ELRS fields found." : "No ELRS fields found -- is the attached TX running ExpressLRS?", response.fields.found === "1" ? "ok" : "warn");
+  render();
+}
+
+async function elrsBindingSet(): Promise<void> {
+  const response = await ui.rc.transport.elrsBindingSet(ui.phrase);
+  setStatus(`ELRS binding phrase set to "${response.fields.phrase ?? ui.phrase}".`, "ok");
+  render();
+}
+
+async function elrsBind(): Promise<void> {
+  await ui.rc.transport.elrsBind();
+  setStatus("ELRS bind command sent -- put the receiver in bind mode now if it isn't already.", "ok");
   render();
 }
 

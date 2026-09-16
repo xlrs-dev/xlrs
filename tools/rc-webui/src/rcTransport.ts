@@ -242,6 +242,22 @@ export class RcSerialTransport {
     return this.request("binding_clear", { target }, 5000);
   }
 
+  // ExpressLRS TX modules don't understand XLRS binding_* -- they expose the
+  // binding phrase and "Bind" action through the standard CRSF parameter
+  // protocol instead. elrsDetect() walks that tree once (up to ~48 fields at
+  // ~400ms each worst case) to locate them; the long timeout matches that.
+  elrsDetect(): Promise<RcMessage> {
+    return this.request("elrs_detect", {}, 20000);
+  }
+
+  elrsBindingSet(phrase: string): Promise<RcMessage> {
+    return this.request("elrs_binding_set", { phrase }, 5000);
+  }
+
+  elrsBind(): Promise<RcMessage> {
+    return this.request("elrs_bind", {}, 5000);
+  }
+
   private async openCurrentPort(): Promise<void> {
     if (!this.port) throw new Error("No serial port selected.");
 

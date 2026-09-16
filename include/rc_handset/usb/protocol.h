@@ -28,6 +28,9 @@ enum class CommandType : uint8_t {
     BindingClear,
     BindingVerify,
     SpecialMode,
+    ElrsDetect,
+    ElrsBindingSet,
+    ElrsBind,
 };
 
 enum class ParseError : uint8_t {

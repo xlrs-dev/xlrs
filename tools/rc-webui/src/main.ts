@@ -1361,18 +1361,11 @@ async function calibrationWizardFinish(): Promise<void> {
   session.calStep = "idle";
   await session.transport.calibrationFinish(true);
   await loadConfig();
-  const warnings = await applyCalibrationTrim(session);
+  await applyCalibrationTrim(session);
   await session.transport.save();
   await refreshStateSnapshot();
   await resumeLiveUpdates(session);
-  if (warnings.length > 0) {
-    // Still saved -- blocking entirely would trap the user in the wizard with
-    // no way to proceed while they go fix a mechanical issue on the bench --
-    // but this needs to be impossible to miss, not a passing status line.
-    setStatus(`Calibration saved, but needs attention: ${warnings.join("; ")}`, "bad");
-  } else {
-    setStatus("Calibration finished and saved.", "ok");
-  }
+  setStatus("Calibration finished and saved.", "ok");
   render();
 }
 
@@ -1381,35 +1374,7 @@ async function calibrationWizardFinish(): Promise<void> {
 const CAL_TRIM_MARGIN_RATIO = 0.015;
 const CAL_ROUND_STEP = 5;
 
-// A biased Hall-effect magnet leaves one side of an axis with much less usable
-// raw range than the other. Because each side is stretched independently to
-// fill the full output range, a small usable range on one side means a tiny
-// physical movement there swings the output from center to full deflection --
-// the exact "sudden jump" symptom a biased magnet produces. Catching this at
-// calibration time (on a bench) beats discovering it as a control problem in
-// the air.
-const CAL_MIN_USABLE_SPAN = 200; // raw ADC counts; below this, that side is oversensitive regardless of the other side
-const CAL_ASYMMETRY_MIN_RATIO = 0.4; // smaller side's span must be at least this fraction of the larger side's
-
-function calibrationAsymmetryWarning(min: number, center: number, max: number): string | null {
-  const leftSpan = center - min;
-  const rightSpan = max - center;
-  if (leftSpan <= 0 || rightSpan <= 0) {
-    return "one side has no usable range at all -- check magnet alignment";
-  }
-  const smaller = Math.min(leftSpan, rightSpan);
-  const larger = Math.max(leftSpan, rightSpan);
-  if (smaller < CAL_MIN_USABLE_SPAN) {
-    return `usable range on one side is only ${smaller} raw counts (needs >= ${CAL_MIN_USABLE_SPAN}) -- that side will be oversensitive`;
-  }
-  if (smaller / larger < CAL_ASYMMETRY_MIN_RATIO) {
-    return `sides are asymmetric (${leftSpan} vs ${rightSpan} raw counts) -- one side will be much more sensitive than the other`;
-  }
-  return null;
-}
-
-async function applyCalibrationTrim(session: DeviceSession): Promise<string[]> {
-  const warnings: string[] = [];
+async function applyCalibrationTrim(session: DeviceSession): Promise<void> {
   for (let axis = 0; axis < AXES.length; axis++) {
     const measuredCenter = session.calMeasuredCenter?.[axis];
     const trimmed = trimAndRoundCalibration(session.config.calMin[axis] ?? 0, session.config.calMax[axis] ?? 4095, measuredCenter);
@@ -1417,10 +1382,7 @@ async function applyCalibrationTrim(session: DeviceSession): Promise<string[]> {
     session.config.calCenter[axis] = trimmed.center;
     session.config.calMax[axis] = trimmed.max;
     await persistConfigPath(`cal.axis.${axis}`);
-    const warning = calibrationAsymmetryWarning(trimmed.min, trimmed.center, trimmed.max);
-    if (warning) warnings.push(`${AXES[axis]}: ${warning}`);
   }
-  return warnings;
 }
 
 function trimAndRoundCalibration(min: number, max: number, measuredCenter?: number): { min: number; center: number; max: number } {
